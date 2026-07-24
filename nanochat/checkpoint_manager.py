@@ -78,9 +78,19 @@ def build_model(checkpoint_dir, step, device, phase):
     with torch.device("meta"):
         model = GPT(model_config)
     # Load the model state
-    model.to_empty(device=device)
-    model.init_weights() # note: this is dumb, but we need to init the rotary embeddings. TODO: fix model re-init
+    model.to_empty(device="cpu")
+    try:
+        model.init_weights()
+    except RuntimeError as e:
+        if 'no kernel image' in str(e):
+            print('Blackwell Bypass: Skipping standard init, zeroing instead...')
+            for p in model.parameters(): p.data.zero_()
+        else:
+            raise e # note: this is dumb, but we need to init the rotary embeddings. TODO: fix model re-init
+    model.init_weights() # Init on CPU
+    model_data = {k: v.cpu() for k, v in model_data.items()}
     model.load_state_dict(model_data, strict=True, assign=True)
+    model.to(device) # Move completed brain to Blackwell GB10
     # Put the model in the right training phase / mode
     if phase == "eval":
         model.eval()

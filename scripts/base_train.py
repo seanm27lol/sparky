@@ -11,13 +11,16 @@ If you are only on CPU/Macbook, you'll want to train a much much smaller LLM. Ex
 python -m scripts.base_train --depth=4 --max_seq_len=512 --device_batch_size=1 --eval_tokens=512 --core_metric_every=-1 --total_batch_size=512 --num_iterations=20
 """
 
+import glob
 import os
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+import signal
 import time
 from contextlib import nullcontext
 
 import wandb
 import torch
+import torch.distributed as dist
 
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.dataloader import tokenizing_distributed_data_loader, tokenizing_distributed_data_loader_with_state
@@ -60,6 +63,7 @@ core_metric_every = 2000 # every how many steps to evaluate the core metric (-1 
 core_metric_max_per_task = 500 # examples per task in estimating the core metric
 sample_every = 2000 # every how many steps to sample from the model
 save_every = -1 # every how many steps to save model checkpoints (-1 = disable, and save only at the end of the run)
+keep_last_checkpoints = 0 # keep only this many most recent checkpoints (0 = keep all)
 # Output
 model_tag = "" # optionally override the model tag for the output checkpoint directory name
 # now allow CLI to override the settings via the configurator lol
@@ -75,6 +79,14 @@ master_process = ddp_rank == 0 # this process will do logging, checkpointing etc
 autocast_ctx = torch.amp.autocast(device_type=device_type, dtype=torch.bfloat16) if device_type == "cuda" else nullcontext()
 synchronize = torch.cuda.synchronize if device_type == "cuda" else lambda: None
 get_max_memory = torch.cuda.max_memory_allocated if device_type == "cuda" else lambda: 0
+
+# Graceful shutdown: catch interrupt/terminate so we can save a checkpoint before exit
+stop_requested = {"flag": False, "signal": None}
+def _request_stop(signum, frame):
+    stop_requested["flag"] = True
+    stop_requested["signal"] = signum
+signal.signal(signal.SIGINT, _request_stop)
+signal.signal(signal.SIGTERM, _request_stop)
 
 # wandb logging init
 use_dummy_wandb = run == "dummy" or not master_process
@@ -196,24 +208,84 @@ def get_muon_momentum(it):
 
 # -----------------------------------------------------------------------------
 # Loop state (variables updated by the training loop)
-
 if not resuming:
     step = 0
+    val_bpb = float("inf")
     min_val_bpb = float("inf")
     smooth_train_loss = 0 # EMA of training loss
     total_training_time = 0 # total wall-clock time of training
 else:
     step = meta_data["step"]
+    val_bpb = meta_data.get("val_bpb", float("inf"))
     loop_state = meta_data["loop_state"]
     min_val_bpb = loop_state["min_val_bpb"]
     smooth_train_loss = loop_state["smooth_train_loss"]
     total_training_time = loop_state["total_training_time"]
+
+def checkpoint_meta():
+    return {
+        "step": step,
+        "val_bpb": val_bpb,
+        "model_config": model_config_kwargs,
+        "user_config": user_config, # inputs to the training script
+        "device_batch_size": device_batch_size,
+        "max_seq_len": max_seq_len,
+        "dataloader_state_dict": dataloader_state_dict,
+        "loop_state": { # all loop state (other than step) so that we can resume training
+            "min_val_bpb": min_val_bpb,
+            "smooth_train_loss": smooth_train_loss,
+            "total_training_time": total_training_time,
+        },
+    }
+
+def prune_old_checkpoints(checkpoint_dir, keep_last, rank):
+    if keep_last <= 0:
+        return
+    model_files = sorted(glob.glob(os.path.join(checkpoint_dir, "model_*.pt")))
+    if len(model_files) <= keep_last:
+        return
+    files_to_remove = model_files[:-keep_last]
+    for model_path in files_to_remove:
+        basename = os.path.basename(model_path)
+        try:
+            step_tag = basename.split("_")[1].split(".")[0]
+        except IndexError:
+            continue
+        meta_path = os.path.join(checkpoint_dir, f"meta_{step_tag}.json")
+        optim_path = os.path.join(checkpoint_dir, f"optim_{step_tag}_rank{rank:d}.pt")
+        for path in (model_path, meta_path, optim_path):
+            if os.path.exists(path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
 
 # -----------------------------------------------------------------------------
 # Training loop
 while True:
     last_step = step == num_iterations # loop runs num_iterations+1 times so that we can eval/save at the end
     flops_so_far = num_flops_per_token * total_batch_size * step
+
+    # honor stop requests (ctrl-c, preemption) by checkpointing and exiting cleanly
+    stop_now = stop_requested["flag"]
+    if ddp:
+        stop_tensor = torch.tensor(1 if stop_now else 0, device=device)
+        dist.all_reduce(stop_tensor, op=dist.ReduceOp.MAX)
+        stop_now = bool(stop_tensor.item())
+    if stop_now:
+        sig = stop_requested.get("signal", None)
+        reason = f"signal {signal.Signals(sig).name}" if sig else "requested stop"
+        print0(f"Stop detected ({reason}), saving checkpoint and exiting.")
+        save_checkpoint(
+            checkpoint_dir,
+            step,
+            orig_model.state_dict(),
+            [opt.state_dict() for opt in optimizers],
+            checkpoint_meta(),
+            rank=ddp_rank,
+        )
+        prune_old_checkpoints(checkpoint_dir, keep_last_checkpoints, ddp_rank)
+        break
 
     # once in a while: evaluate the val bpb (all ranks participate)
     if last_step or step % eval_every == 0:
@@ -277,22 +349,10 @@ while True:
             step,
             orig_model.state_dict(), # model parameters
             [opt.state_dict() for opt in optimizers], # optimizer states
-            { # metadata saved as json
-                "step": step,
-                "val_bpb": val_bpb, # loss at last step
-                "model_config": model_config_kwargs,
-                "user_config": user_config, # inputs to the training script
-                "device_batch_size": device_batch_size,
-                "max_seq_len": max_seq_len,
-                "dataloader_state_dict": dataloader_state_dict,
-                "loop_state": { # all loop state (other than step) so that we can resume training
-                    "min_val_bpb": min_val_bpb,
-                    "smooth_train_loss": smooth_train_loss,
-                    "total_training_time": total_training_time,
-                },
-            },
+            checkpoint_meta(), # metadata saved as json
             rank=ddp_rank,
         )
+        prune_old_checkpoints(checkpoint_dir, keep_last_checkpoints, ddp_rank)
 
     # termination conditions (TODO: possibly also add loss explosions etc.)
     if last_step:

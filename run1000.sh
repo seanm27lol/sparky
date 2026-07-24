@@ -73,8 +73,10 @@ python -m scripts.tok_eval
 
 # Number of processes/GPUs to use
 NPROC_PER_NODE=8
+CHECKPOINT_EVERY=${CHECKPOINT_EVERY:-2000}
+KEEP_LAST_CHECKPOINTS=${KEEP_LAST_CHECKPOINTS:-3}
 
-torchrun --standalone --nproc_per_node=$NPROC_PER_NODE -m scripts.base_train -- --depth=32 --device_batch_size=8 --run=$WANDB_RUN
+torchrun --standalone --nproc_per_node=$NPROC_PER_NODE -m scripts.base_train -- --depth=32 --device_batch_size=8 --run=$WANDB_RUN --save_every=$CHECKPOINT_EVERY --keep_last_checkpoints=$KEEP_LAST_CHECKPOINTS
 torchrun --standalone --nproc_per_node=$NPROC_PER_NODE -m scripts.base_loss
 torchrun --standalone --nproc_per_node=$NPROC_PER_NODE -m scripts.base_eval
 

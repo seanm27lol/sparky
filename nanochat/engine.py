@@ -28,10 +28,16 @@ def timeout(duration, formula):
     def timeout_handler(signum, frame):
         raise Exception(f"'{formula}': timed out after {duration} seconds")
 
+    prev_handler = signal.getsignal(signal.SIGALRM)
     signal.signal(signal.SIGALRM, timeout_handler)
-    signal.alarm(duration)
-    yield
-    signal.alarm(0)
+    prev_alarm = signal.alarm(duration)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, prev_handler)
+        if prev_alarm:
+            signal.alarm(prev_alarm)
 
 def eval_with_timeout(formula, max_time=3):
     try:
@@ -40,7 +46,6 @@ def eval_with_timeout(formula, max_time=3):
                 warnings.simplefilter("ignore", SyntaxWarning)
                 return eval(formula, {"__builtins__": {}}, {})
     except Exception as e:
-        signal.alarm(0)
         # print(f"Warning: Failed to eval {formula}, exception: {e}") # it's ok ignore wrong calculator usage
         return None
 
@@ -49,18 +54,17 @@ def use_calculator(expr):
     Evaluate a Python expression safely.
     Supports both math expressions and string operations like .count()
     """
-    # Remove commas from numbers
-    expr = expr.replace(",", "")
-
     # Check if it's a pure math expression (old behavior)
-    if all([x in "0123456789*+-/.() " for x in expr]):
+    if all([x in "0123456789*+-/.(), " for x in expr]):
+        # Remove commas from numbers
+        expr = expr.replace(",", "")
         if "**" in expr:  # disallow power operator
             return None
         return eval_with_timeout(expr)
 
     # Check if it's a string operation we support
-    # Allow: strings (single/double quotes), .count(), letters, numbers, spaces, parens
-    allowed_chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'\"()._ "
+    # Allow: strings (single/double quotes), .count(), letters, numbers, spaces, parens, commas
+    allowed_chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'\"()._, "
     if not all([x in allowed_chars for x in expr]):
         return None
 
@@ -217,12 +221,11 @@ class Engine:
         )
         ids = torch.tensor([tokens], dtype=torch.long, device=device)
         logits = self.model.forward(ids, kv_cache=kv_cache_prefill)
-        logits = logits[:, -1, :]
-        next_ids = sample_next_token(logits, rng, temperature, top_k)  # (B, 1)
-        sampled_tokens = next_ids[:, 0].tolist()
+        prefill_logits = logits[:, -1, :]
 
         # 2) Replicate the KV cache for each sample/row
         kv_length_hint = (len(tokens) + max_tokens) if max_tokens is not None else self.model.config.sequence_len
+        kv_length_hint = max(kv_length_hint, len(tokens))
         kv_cache_decode = KVCache(
             batch_size=num_samples,
             seq_len=kv_length_hint,
@@ -247,9 +250,12 @@ class Engine:
 
             # Get sampled tokens - either from prefill or from forward pass
             if first_iteration:
-                # Use the tokens we already sampled from prefill
-                sampled_tokens = [sampled_tokens[0]] * num_samples  # Broadcast first token to all rows
-                # TODO: we should sample a token for each row instead of broadcasting
+                # Sample a token for each row from the prefill logits
+                logits_for_sample = prefill_logits
+                if num_samples > 1:
+                    logits_for_sample = prefill_logits.expand(num_samples, -1)
+                next_ids = sample_next_token(logits_for_sample, rng, temperature, top_k)  # (B, 1)
+                sampled_tokens = next_ids[:, 0].tolist()
                 first_iteration = False
             else:
                 # Forward the model and get the next token for each row

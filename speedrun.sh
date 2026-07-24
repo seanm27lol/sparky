@@ -84,9 +84,11 @@ wait $DATASET_DOWNLOAD_PID
 
 # Number of processes/GPUs to use
 NPROC_PER_NODE=8
+CHECKPOINT_EVERY=${CHECKPOINT_EVERY:-2000}
+KEEP_LAST_CHECKPOINTS=${KEEP_LAST_CHECKPOINTS:-3}
 
 # pretrain the d20 model
-torchrun --standalone --nproc_per_node=$NPROC_PER_NODE -m scripts.base_train -- --depth=20 --run=$WANDB_RUN
+torchrun --standalone --nproc_per_node=$NPROC_PER_NODE -m scripts.base_train -- --depth=20 --run=$WANDB_RUN --save_every=$CHECKPOINT_EVERY --keep_last_checkpoints=$KEEP_LAST_CHECKPOINTS
 # evaluate the model on a larger chunk of train/val data and draw some samples
 torchrun --standalone --nproc_per_node=$NPROC_PER_NODE -m scripts.base_loss
 # evaluate the model on CORE tasks
